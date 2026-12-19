@@ -4,6 +4,7 @@ namespace App\Http\Controllers;
 
 use App\Models\Payment;
 use App\Models\User;
+use App\Services\BorderPayService;
 use App\Services\PakasirService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
@@ -13,6 +14,7 @@ use Illuminate\Support\Str;
 
 class PaymentController extends Controller
 {
+    private ?BorderPayService $borderPayService = null;
     private ?PakasirService $pakasirService = null;
 
     public function __construct()
@@ -21,14 +23,32 @@ class PaymentController extends Controller
     }
 
     /**
-     * Get PakasirService instance (lazy loaded)
+     * Get BorderPayService instance (lazy loaded)
+     */
+    private function getBorderPayService(): BorderPayService
+    {
+        if ($this->borderPayService === null) {
+            $this->borderPayService = app(BorderPayService::class);
+        }
+
+        return $this->borderPayService;
+    }
+
+    /**
+     * Get PakasirService instance (lazy loaded for legacy v2 orders)
      */
     private function getPakasirService(): PakasirService
     {
         if ($this->pakasirService === null) {
             $this->pakasirService = app(PakasirService::class);
         }
+
         return $this->pakasirService;
+    }
+
+    private function isBorderPayPayment(Payment $payment): bool
+    {
+        return ($payment->metadata['provider'] ?? null) === 'borderpay';
     }
 
     /**
@@ -66,7 +86,7 @@ class PaymentController extends Controller
             $addonPrice = \App\Support\PaymentPackages::ADDON_PRICE;
         }
 
-        // Group payment channels by category for the view (Hardcoded for Pakasir common options)
+        // QRIS-only payment channel
         $groupedChannels = collect([
             'E_WALLET' => [
                 [
@@ -76,32 +96,6 @@ class PaymentController extends Controller
                     'category' => ['code' => 'E_WALLET', 'name' => 'Digital Wallet']
                 ]
             ],
-            'BANK_TRANSFER' => [
-                [
-                    'code' => 'bca_va',
-                    'name' => 'BCA Virtual Account',
-                    'image_url' => asset('images/bca.png'),
-                    'category' => ['code' => 'BANK_TRANSFER', 'name' => 'Virtual Account']
-                ],
-                [
-                    'code' => 'bni_va',
-                    'name' => 'BNI Virtual Account',
-                    'image_url' => asset('images/bni.png'),
-                    'category' => ['code' => 'BANK_TRANSFER', 'name' => 'Virtual Account']
-                ],
-                [
-                    'code' => 'bri_va',
-                    'name' => 'BRI Virtual Account',
-                    'image_url' => asset('images/bri.png'),
-                    'category' => ['code' => 'BANK_TRANSFER', 'name' => 'Virtual Account']
-                ],
-                [
-                    'code' => 'permata_va',
-                    'name' => 'Permata Virtual Account',
-                    'image_url' => asset('images/permata.png'),
-                    'category' => ['code' => 'BANK_TRANSFER', 'name' => 'Virtual Account']
-                ]
-            ]
         ])->map(function ($items) {
             return collect($items);
         });
@@ -121,11 +115,10 @@ class PaymentController extends Controller
             return redirect()->route('profile.edit', ['tab' => 'membership']);
         }
 
-        // Pakasir is simpler, we just need a price and duration
-        $premiumPrice = (int) \App\Models\Setting::get('premium_price', 9999);
-        $premiumDuration = (int) config('pakasir.premium_duration_days', 365);
+        $premiumPrice = (int) \App\Models\Setting::get('premium_price', config('borderpay.premium_price', 9999));
+        $premiumDuration = (int) config('borderpay.premium_duration_days', config('pakasir.premium_duration_days', 365));
 
-        // Group payment channels by category for the view (Hardcoded for Pakasir common options)
+        // QRIS-only payment channel
         $groupedChannels = collect([
             'E_WALLET' => [
                 [
@@ -135,34 +128,7 @@ class PaymentController extends Controller
                     'category' => ['code' => 'E_WALLET', 'name' => 'Digital Wallet']
                 ]
             ],
-            'BANK_TRANSFER' => [
-                [
-                    'code' => 'bca_va',
-                    'name' => 'BCA Virtual Account',
-                    'image_url' => asset('images/bca.png'),
-                    'category' => ['code' => 'BANK_TRANSFER', 'name' => 'Virtual Account']
-                ],
-                [
-                    'code' => 'bni_va',
-                    'name' => 'BNI Virtual Account',
-                    'image_url' => asset('images/bni.png'),
-                    'category' => ['code' => 'BANK_TRANSFER', 'name' => 'Virtual Account']
-                ],
-                [
-                    'code' => 'bri_va',
-                    'name' => 'BRI Virtual Account',
-                    'image_url' => asset('images/bri.png'),
-                    'category' => ['code' => 'BANK_TRANSFER', 'name' => 'Virtual Account']
-                ],
-                [
-                    'code' => 'permata_va',
-                    'name' => 'Permata Virtual Account',
-                    'image_url' => asset('images/permata.png'),
-                    'category' => ['code' => 'BANK_TRANSFER', 'name' => 'Virtual Account']
-                ]
-            ]
-        ])
-->map(function ($items) {
+        ])->map(function ($items) {
             return collect($items);
         });
 
@@ -170,12 +136,12 @@ class PaymentController extends Controller
     }
 
     /**
-     * Create payment and redirect to Pakasir payment page
+     * Create payment and redirect to BorderPay hosted checkout page
      */
     public function checkout(Request $request)
     {
         $request->validate([
-            'payment_channel_code' => 'required|string|in:qris,bank_transfer',
+            'payment_channel_code' => 'required|string|in:qris',
             'package_type' => 'nullable|string|in:premium,addon_10,cl_addon_15',
         ]);
 
@@ -196,72 +162,89 @@ class PaymentController extends Controller
         try {
             DB::beginTransaction();
 
-            // Generate unique order ID
+            // Generate unique order ID (max 64 chars, matches BorderPay [A-Za-z0-9._-])
             $orderId = 'TRAKERJA-' . strtoupper(Str::random(10)) . '-' . time();
 
             // Determine amount based on package type
             if ($packageType === 'addon_10' || $packageType === 'cl_addon_15') {
                 $amount = \App\Support\PaymentPackages::ADDON_PRICE;
             } else {
-                $amount = (int) \App\Models\Setting::get('premium_price', 9999);
+                $amount = (int) \App\Models\Setting::get('premium_price', config('borderpay.premium_price', 9999));
             }
+
+            $borderPay = $this->getBorderPayService();
+            $mode = $borderPay->mode();
+            if ($mode === null) {
+                throw new \RuntimeException('BorderPay configuration is incomplete');
+            }
+
+            $returnUrl = route('payment.callback', ['order_id' => $orderId]);
+            $selectedChannel = $request->payment_channel_code;
 
             // Create payment record
             $payment = Payment::create([
                 'user_id' => $user->id,
                 'order_id' => $orderId,
                 'amount' => $amount,
-                'payment_channel_code' => $request->payment_channel_code,
+                'payment_channel_code' => $selectedChannel,
                 'customer_name' => $user->name,
                 'customer_email' => $user->email,
                 'customer_phone' => $user->phone ?? '0000000000',
                 'status' => 'PENDING',
                 'request_at' => now(),
-                'callback_url' => route('payment.callback', ['order_id' => $orderId]),
+                'callback_url' => $returnUrl,
                 'notification_url' => route('payment.webhook'),
                 'notes' => $packageType,
-                'metadata' => ['package_type' => $packageType, 'pakasir_api_version' => 2],
+                'pakasir_is_sandbox' => ($mode === 'test'),
+                'metadata' => [
+                    'package_type' => $packageType,
+                    'provider' => 'borderpay',
+                    'borderpay_mode' => $mode,
+                ],
             ]);
 
-            $qrisOnly = ($request->payment_channel_code === 'qris');
-            if ($qrisOnly && $amount > 10000000) {
-                throw new \RuntimeException('Amount exceeds QRIS limit');
-            }
-            $created = $this->getPakasirService()->createTransaction($orderId, $amount, 'payment_link');
+            // QRIS-only checkout via BorderPay
+            $created = $borderPay->createPayment(
+                referenceId: $orderId,
+                amount: $amount,
+                method: 'qris',
+                returnUrl: $returnUrl,
+            );
             if (! $created['success']) {
                 throw new \RuntimeException($created['error']);
             }
-            $txnId = $created['data']['txn_id'];
-            $redirectUrl = route('payment.callback', ['order_id' => $orderId]);
 
-            $paymentUrl = $this->getPakasirService()->generatePaymentUrl(
-                txnId: $txnId,
-                qrisOnly: $qrisOnly,
-                redirectUrl: $redirectUrl
-            );
+            $paymentUrl = $created['data']['pay_url'];
+            $expiresAt = ! empty($created['data']['expires_at'])
+                ? \Illuminate\Support\Carbon::parse($created['data']['expires_at'])
+                : null;
 
-            // Update payment with redirect URL
             $payment->update([
                 'redirect_url' => $paymentUrl,
-                'pakasir_txn_id' => $txnId,
-                'pakasir_is_sandbox' => (bool) config('pakasir.sandbox'),
+                'expired_at' => $expiresAt,
                 'status' => 'WAITING',
+                'metadata' => array_merge($payment->metadata ?? [], array_filter([
+                    'fee' => $created['data']['fee'] ?? null,
+                    'fee_borne_by' => $created['data']['fee_borne_by'] ?? null,
+                    'customer_pays' => $created['data']['customer_pays'] ?? null,
+                    'merchant_receives' => $created['data']['merchant_receives'] ?? null,
+                ], fn ($value) => $value !== null)),
             ]);
 
             DB::commit();
 
-            Log::info('Pakasir: Payment created successfully', [
+            Log::info('BorderPay: Payment created successfully', [
                 'order_id' => $orderId,
                 'user_id' => $user->id,
                 'package_type' => $packageType,
+                'mode' => $mode,
             ]);
 
-            // Redirect to Pakasir payment page
             return redirect($paymentUrl);
 
         } catch (\Exception $e) {
             DB::rollBack();
-            Log::error('Pakasir: Payment checkout failed', [
+            Log::error('BorderPay: Payment checkout failed', [
                 'error' => $e->getMessage(),
                 'user_id' => $user->id,
             ]);
@@ -273,29 +256,52 @@ class PaymentController extends Controller
     }
 
     /**
-     * Handle callback from Pakasir payment page
+     * Handle browser return callback from payment page
      */
     public function callback(Request $request)
     {
-        Log::info('Pakasir: Payment callback received (Redirect)', [
+        Log::info('Payment callback received (Redirect)', [
             'params' => $request->all(),
         ]);
 
-        $orderId = $request->input('order_id');
+        $orderId = $request->input('order_id') ?? $request->input('order');
 
-        if (!$orderId) {
+        if (! $orderId) {
             return redirect()->route('tracker')
                 ->with('error', __('Data pembayaran tidak valid.'));
         }
 
         $payment = Payment::where('order_id', $orderId)->first();
 
-        if (!$payment) {
+        if (! $payment) {
             return redirect()->route('tracker')
                 ->with('error', __('Pembayaran tidak ditemukan.'));
         }
 
-        // Since this is a simple redirect, we should check status via API
+        if ($this->isBorderPayPayment($payment)) {
+            $statusCheck = $this->getBorderPayService()->checkPaymentStatus($orderId);
+
+            if ($statusCheck['success']) {
+                $status = $statusCheck['data']['status'] ?? 'pending';
+
+                if ($status === 'paid') {
+                    $this->handleSuccessfulBorderPayPayment($payment, $statusCheck['data']);
+                    return redirect()->route('payment.success', ['orderId' => $orderId]);
+                }
+                if ($status === 'expired') {
+                    $payment->markAsExpired();
+                    return redirect()->route('payment.failed', ['orderId' => $orderId]);
+                }
+                if ($status === 'failed') {
+                    $payment->markAsFailed();
+                    return redirect()->route('payment.failed', ['orderId' => $orderId]);
+                }
+            }
+
+            return redirect()->route('payment.waiting', ['orderId' => $orderId]);
+        }
+
+        // Legacy Pakasir v2 fallback for existing in-flight orders
         $statusCheck = $this->getPakasirService()->checkTransactionStatus(
             $orderId, $payment->amount, $payment->pakasir_txn_id, $payment->pakasir_is_sandbox
         );
@@ -313,73 +319,78 @@ class PaymentController extends Controller
             }
         }
 
-        // If not completed yet or check failed, show waiting page
         return redirect()->route('payment.waiting', ['orderId' => $orderId]);
     }
 
     /**
-     * Handle webhook notification from Pakasir
+     * Handle webhook notification from BorderPay
      */
     public function webhook(Request $request)
     {
-        $secret = (string) config('pakasir.webhook_secret');
-        if ($secret === '') {
+        $token = (string) config('borderpay.webhook_token');
+        if ($token === '') {
             return response()->json(['message' => 'Webhook configuration unavailable'], 503);
         }
-        if (! hash_equals($secret, (string) $request->header('X-Secret', ''))) {
-            return response()->json(['message' => 'Invalid webhook secret'], 401);
+
+        $headerToken = (string) $request->header('x-borderpay-token', '');
+        if (! hash_equals($token, $headerToken)) {
+            return response()->json(['message' => 'Invalid webhook token'], 401);
         }
-        // Pakasir's documented curl example sends JSON without a JSON content type.
+
         if (! $request->isJson() && is_array($json = json_decode($request->getContent(), true))) {
             $request->merge($json);
         }
-        $data = $request->validate([
-            'txn_id' => 'required|string|max:100|regex:/\A[a-zA-Z0-9_-]+\z/',
-            'order_id' => 'required|string|max:255',
-            'project' => 'sometimes|required|string|max:255',
-            'amount' => 'required|integer|min:1',
-            'status' => 'required|in:pending,completed,canceled',
-            'is_sandbox' => 'required|boolean',
-        ]);
-        $orderId = $data['order_id'];
 
-        if (isset($data['project']) && $data['project'] !== config('pakasir.slug')) {
-            return response()->json(['message' => __('Project mismatch')], 400);
+        $validated = $request->validate([
+            'event' => 'sometimes|required|string|max:100',
+            'mode' => 'sometimes|required|in:live,test',
+            'data' => 'required|array',
+            'data.reference_id' => 'required|string|max:64|regex:/\A[A-Za-z0-9._-]+\z/',
+            'data.order_id' => 'sometimes|nullable|string|max:64',
+            'data.slug' => 'sometimes|nullable|string|max:255',
+            'data.status' => 'required|in:pending,paid,expired,failed',
+            'data.amount' => 'sometimes|required|integer|min:1',
+            'data.mode' => 'sometimes|nullable|in:live,test',
+        ]);
+
+        $data = $validated['data'];
+        $referenceId = $data['reference_id'];
+        $expectedMode = $this->getBorderPayService()->mode();
+        $payloadMode = $validated['mode'] ?? $data['mode'] ?? $request->header('x-borderpay-mode');
+
+        if ($expectedMode === null) {
+            return response()->json(['message' => 'Payment configuration unavailable'], 503);
         }
 
-        $payment = Payment::where('order_id', $orderId)->first();
+        if ($payloadMode !== null && $payloadMode !== $expectedMode) {
+            return response()->json(['message' => 'Environment mismatch'], 400);
+        }
+
+        $configuredSlug = (string) config('borderpay.slug');
+        if ($configuredSlug !== '' && ! empty($data['slug']) && $data['slug'] !== $configuredSlug) {
+            return response()->json(['message' => 'Project mismatch'], 400);
+        }
+
+        $payment = Payment::where('order_id', $referenceId)->first();
         if (! $payment) {
             return response()->json(['message' => __('Payment not found')], 404);
         }
 
-        if ($payment->amount !== (int) $data['amount']) {
-            return response()->json(['message' => __('Amount mismatch')], 400);
-        }
-        if ($payment->pakasir_txn_id !== $data['txn_id'] || $payment->pakasir_is_sandbox === null
-            || ! is_bool($data['is_sandbox']) || $payment->pakasir_is_sandbox !== $data['is_sandbox']
-            || $data['is_sandbox'] !== (bool) config('pakasir.sandbox')) {
-            return response()->json(['message' => 'Transaction or environment mismatch'], 400);
-        }
-
         $payload = $request->all();
-
-        // Payload IDs are untrusted; payment state guards grants after provider verification.
+        $event = $validated['event'] ?? (string) $request->header('x-borderpay-event', 'payment.update');
         $transactionId = hash('sha256', json_encode($payload));
 
-        // Create webhook log record
         $webhookLog = \App\Models\WebhookLog::create([
-            'provider' => 'pakasir',
+            'provider' => 'borderpay',
             'transaction_id' => $transactionId,
-            'reference_id' => $orderId,
-            'event_type' => 'payment_update',
+            'reference_id' => $referenceId,
+            'event_type' => $event,
             'payload' => $payload,
             'status' => 'received',
         ]);
 
         try {
-            $verification = $this->getPakasirService()->checkTransactionStatus(
-                $payment->order_id, $payment->amount, $payment->pakasir_txn_id, $payment->pakasir_is_sandbox
-            );
+            $verification = $this->getBorderPayService()->checkPaymentStatus($referenceId);
             if (! $verification['success']) {
                 $webhookLog->update(['status' => 'failed', 'notes' => 'Provider verification failed']);
 
@@ -387,25 +398,29 @@ class PaymentController extends Controller
             }
 
             $transaction = $verification['data'];
-            $status = $transaction['status'];
-            if ($data['status'] === 'completed' && $status === 'pending') {
-                $webhookLog->update(['status' => 'failed', 'notes' => 'Provider completion not yet visible']);
+            $verifiedStatus = $transaction['status'];
+
+            if ($data['status'] === 'paid' && $verifiedStatus === 'pending') {
+                $webhookLog->update(['status' => 'failed', 'notes' => 'Provider paid status not yet visible']);
 
                 return response()->json(['message' => 'Payment confirmation pending; retry shortly'], 503);
             }
-            if ($status === 'completed') {
-                $this->handleSuccessfulPayment($payment, $transaction);
-            } elseif ($status === 'canceled') {
-                $payment->markAsCanceled();
+
+            if ($verifiedStatus === 'paid') {
+                $this->handleSuccessfulBorderPayPayment($payment, $transaction);
+            } elseif ($verifiedStatus === 'expired') {
+                $payment->markAsExpired();
+            } elseif ($verifiedStatus === 'failed') {
+                $payment->markAsFailed();
             }
 
             $webhookLog->update(['status' => 'processed']);
 
             return response()->json(['message' => __('Webhook processed successfully')], 200);
-        } catch (\Exception $e) {
-            Log::error('Pakasir: Webhook processing failed', [
+        } catch (\Throwable $e) {
+            Log::error('BorderPay: Webhook processing failed', [
                 'error' => $e->getMessage(),
-                'order_id' => $orderId,
+                'order_id' => $referenceId,
             ]);
             $webhookLog->update(['status' => 'failed', 'notes' => $e->getMessage()]);
 
@@ -414,11 +429,19 @@ class PaymentController extends Controller
     }
 
     /**
-     * Common logic for successful payment
+     * Common logic for successful legacy Pakasir payment
      */
     private function handleSuccessfulPayment(Payment $payment, array $data): void
     {
         app(\App\Services\PaymentSettlementService::class)->settle($payment, $data);
+    }
+
+    /**
+     * Common logic for successful BorderPay payment
+     */
+    private function handleSuccessfulBorderPayPayment(Payment $payment, array $data): void
+    {
+        app(\App\Services\PaymentSettlementService::class)->settleBorderPay($payment, $data);
     }
 
     /**
@@ -528,24 +551,40 @@ class PaymentController extends Controller
             return response()->json(['success' => false, 'message' => __('Payment not found')], 404);
         }
 
-        $statusCheck = $this->getPakasirService()->checkTransactionStatus(
-            $orderId, $payment->amount, $payment->pakasir_txn_id, $payment->pakasir_is_sandbox
-        );
+        if ($this->isBorderPayPayment($payment)) {
+            $statusCheck = $this->getBorderPayService()->checkPaymentStatus($orderId);
 
-        if (!($statusCheck['success'] ?? false)) {
-            return response()->json([
-                'success' => false,
-                'message' => __('Status pembayaran belum dapat diverifikasi. Silakan coba lagi.'),
-            ], 503);
-        }
+            if (! ($statusCheck['success'] ?? false)) {
+                return response()->json([
+                    'success' => false,
+                    'message' => __('Status pembayaran belum dapat diverifikasi. Silakan coba lagi.'),
+                ], 503);
+            }
 
-
-        if ($statusCheck['success']) {
             $status = $statusCheck['data']['status'] ?? null;
+            if ($status === 'paid' && $payment->status !== 'SUCCESS') {
+                $this->handleSuccessfulBorderPayPayment($payment, $statusCheck['data']);
+                $payment->refresh();
+            } elseif ($status === 'expired') {
+                $payment->markAsExpired();
+            } elseif ($status === 'failed') {
+                $payment->markAsFailed();
+            }
+        } else {
+            $statusCheck = $this->getPakasirService()->checkTransactionStatus(
+                $orderId, $payment->amount, $payment->pakasir_txn_id, $payment->pakasir_is_sandbox
+            );
 
+            if (! ($statusCheck['success'] ?? false)) {
+                return response()->json([
+                    'success' => false,
+                    'message' => __('Status pembayaran belum dapat diverifikasi. Silakan coba lagi.'),
+                ], 503);
+            }
+
+            $status = $statusCheck['data']['status'] ?? null;
             if ($status === 'completed' && $payment->status !== 'SUCCESS') {
                 $this->handleSuccessfulPayment($payment, $statusCheck['data']);
-                // Refresh data model pembayaran agar status terbarunya langsung terambil (SUCCESS)
                 $payment->refresh();
             }
             if ($status === 'canceled') {

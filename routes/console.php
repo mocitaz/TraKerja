@@ -8,6 +8,8 @@ Schedule::command('ai-photos:recover')->everyMinute()->withoutOverlapping();
 Schedule::command('ai-studio:recover')->everyMinute()->withoutOverlapping();
 Schedule::command('ai-photos:recover --cleanup')->hourly()->withoutOverlapping();
 Schedule::command('data-exports:cleanup')->everyTenMinutes()->withoutOverlapping();
+Schedule::command('payments:sync-pending')->everyTenMinutes()->withoutOverlapping()
+    ->description('Reconcile pending BorderPay and legacy Pakasir payments');
 
 Artisan::command('inspire', function () {
     $this->comment(Inspiring::quote());

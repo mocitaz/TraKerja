@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Admin;
 
 use App\Http\Controllers\Controller;
 use App\Models\Payment;
+use App\Services\BorderPayService;
 use App\Services\YukkPaymentService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -69,7 +70,8 @@ class PaymentController extends Controller
             'success' => true,
             'payment' => $payment->only(['id', 'order_id', 'amount', 'status', 'payment_channel_code', 'payment_channel_name', 'payment_category', 'va_number', 'created_at', 'paid_at', 'expired_at', 'va_expired_at', 'yukk_transaction_code', 'pakasir_txn_id', 'pakasir_is_sandbox', 'notes', 'customer_name', 'customer_email']) + [
                 'payment_method' => $payment->payment_method,
-                'can_cancel' => in_array($payment->status, ['PENDING', 'WAITING'], true) && (bool) $payment->yukk_transaction_code,
+                'can_cancel' => in_array($payment->status, ['PENDING', 'WAITING'], true)
+                    && (($payment->metadata['provider'] ?? null) === 'borderpay' || (bool) $payment->yukk_transaction_code),
             ],
             'user' => $payment->user ? ['id' => $payment->user->id, 'name' => $payment->user->name, 'email' => $payment->user->email, 'avatar_url' => $payment->user->avatar_url] : null,
         ]);
@@ -89,10 +91,45 @@ class PaymentController extends Controller
             ], 400);
         }
 
+        if (($payment->metadata['provider'] ?? null) === 'borderpay') {
+            try {
+                $response = app(BorderPayService::class)->cancelPayment($payment->order_id);
+
+                if ($response['success']) {
+                    $payment->markAsExpired();
+
+                    Log::info('BorderPay payment canceled by admin', [
+                        'payment_id' => $payment->id,
+                        'order_id' => $payment->order_id,
+                    ]);
+
+                    return response()->json([
+                        'success' => true,
+                        'message' => __('Payment berhasil dibatalkan'),
+                    ]);
+                }
+
+                return response()->json([
+                    'success' => false,
+                    'message' => $response['error'] ?? 'Gagal membatalkan payment',
+                ], 400);
+            } catch (\Exception $e) {
+                Log::error('Failed to cancel BorderPay payment', [
+                    'error' => $e->getMessage(),
+                    'payment_id' => $payment->id,
+                ]);
+
+                return response()->json([
+                    'success' => false,
+                    'message' => __('Error: ').$e->getMessage(),
+                ], 500);
+            }
+        }
+
         if (!$payment->yukk_transaction_code) {
             return response()->json([
                 'success' => false,
-                'message' => __('Payment tidak memiliki YUKK transaction code'),
+                'message' => __('Payment tidak mendukung pembatalan otomatis'),
             ], 400);
         }
 

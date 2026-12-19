@@ -35,20 +35,31 @@ final class PaymentPresentation
             return null;
         }
         $url = $payment->redirect_url;
-        return $payment->pakasir_txn_id && is_string($url) && filter_var($url, FILTER_VALIDATE_URL)
-            && parse_url($url, PHP_URL_SCHEME) === 'https'
-            && parse_url($url, PHP_URL_HOST) === 'app.pakasir.com'
-            && ! parse_url($url, PHP_URL_USER) && ! parse_url($url, PHP_URL_PASS)
-            && ! parse_url($url, PHP_URL_PORT)
-            && parse_url($url, PHP_URL_PATH) === '/pay-v2/'.$payment->pakasir_txn_id ? $url : null;
+        if (! is_string($url) || ! filter_var($url, FILTER_VALIDATE_URL)) {
+            return null;
+        }
+        $parts = parse_url($url);
+        if (($parts['scheme'] ?? null) !== 'https' || isset($parts['user']) || isset($parts['pass']) || isset($parts['port'])) {
+            return null;
+        }
+        if (($payment->metadata['provider'] ?? null) === 'borderpay') {
+            return ($parts['host'] ?? null) === 'borderpay.id' ? $url : null;
+        }
+
+        return $payment->pakasir_txn_id
+            && ($parts['host'] ?? null) === 'app.pakasir.com'
+            && ($parts['path'] ?? null) === '/pay-v2/'.$payment->pakasir_txn_id ? $url : null;
     }
 
     public static function method(Payment $payment): string
     {
+        $default = ($payment->metadata['provider'] ?? null) === 'borderpay' ? 'BorderPay checkout' : 'Pakasir checkout';
+
         return $payment->payment_channel_name ?: match ($payment->payment_channel_code) {
-            'qris' => 'QRIS', 'bank_transfer' => 'Bank transfer', 'bca_va' => 'BCA virtual account',
-            'bni_va' => 'BNI virtual account', 'bri_va' => 'BRI virtual account', 'permata_va' => 'Permata virtual account',
-            default => 'Pakasir checkout',
+            'qris' => 'QRIS', 'bank_transfer' => 'Bank transfer', 'va' => 'Virtual account', 'ewallet' => 'E-wallet',
+            'bca_va' => 'BCA virtual account', 'bni_va' => 'BNI virtual account',
+            'bri_va' => 'BRI virtual account', 'permata_va' => 'Permata virtual account',
+            default => $default,
         };
     }
 

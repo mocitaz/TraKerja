@@ -2,7 +2,8 @@
     use App\Support\PaymentPresentation;
     $state = PaymentPresentation::status($payment);
     $pending = in_array($state, ['PENDING', 'WAITING'], true);
-    $needsReview = $pending && ! $payment->pakasir_txn_id;
+    $isBorderPay = ($payment->metadata['provider'] ?? null) === 'borderpay';
+    $needsReview = $pending && ! $isBorderPay && ! $payment->pakasir_txn_id;
     $polling = $pending && ! $needsReview;
     $paid = $state === 'SUCCESS';
     $resumeUrl = PaymentPresentation::resumeUrl($payment);
@@ -14,7 +15,9 @@
         'FAILED' => 'This order is marked as failed. Review its details before starting another payment.',
         'CANCELED' => 'This order has been canceled. You can start a new checkout when you’re ready.',
         'EXPIRED' => 'The payment window for this order has ended. Start a new checkout to continue.',
-        'PENDING', 'WAITING' => 'Complete your payment on Pakasir. We’ll check for confirmation here.',
+        'PENDING', 'WAITING' => $isBorderPay
+            ? 'Complete your payment on BorderPay. We’ll check for confirmation here.'
+            : 'Complete your payment on Pakasir. We’ll check for confirmation here.',
         default => 'We can’t display a confirmed status for this order. Contact support with the order number.',
     };
     if ($needsReview) {
